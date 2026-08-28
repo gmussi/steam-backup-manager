@@ -28,6 +28,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             paths::get_app_data_dir,
+            config::get_backup_root,
+            config::set_backup_root,
             steam::list_installed_games,
             savepaths::resolve_save_paths,
             savepaths::set_manual_save_path_override,

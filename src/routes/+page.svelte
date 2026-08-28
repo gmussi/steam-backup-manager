@@ -99,7 +99,10 @@
 </script>
 
 <main class="container">
-  <h1>Steam Games</h1>
+  <div class="page-header">
+    <h1>Steam Games</h1>
+    <a class="settings-link" href="/settings" aria-label="Settings">Settings</a>
+  </div>
 
   {#if status === "loading"}
     <p class="status-message" role="status">Loading installed Steam games…</p>
@@ -181,9 +184,29 @@
     flex-direction: column;
   }
 
+  .page-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    margin-bottom: 1rem;
+  }
+
   h1 {
     text-align: center;
-    margin-bottom: 1rem;
+    margin: 0;
+  }
+
+  .settings-link {
+    position: absolute;
+    right: 0;
+    color: #646cff;
+    text-decoration: none;
+    font-size: 0.9em;
+  }
+
+  .settings-link:hover {
+    color: #535bf2;
   }
 
   .status-message {
@@ -284,6 +307,10 @@
     :root {
       color: #f6f6f6;
       background-color: #2f2f2f;
+    }
+
+    .settings-link:hover {
+      color: #24c8db;
     }
 
     .search-input,
