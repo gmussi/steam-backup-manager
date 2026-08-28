@@ -134,13 +134,30 @@ impl ManifestIndex {
     /// Returns an empty list (never an error) when the appid isn't in the
     /// manifest or none of its resolved paths exist — callers treat that as
     /// "no automatic mapping" rather than a failure.
+    ///
+    /// `entry.files` is a `HashMap`, whose iteration order is randomly
+    /// seeded per process — but [`crate::restore::restore_backup_in`] maps
+    /// a restore's live save paths back onto an archive's `<index>-...`
+    /// folders purely by position, and that position is fixed at the time
+    /// [`crate::backups::create_backup_in`] was called (a separate app
+    /// session from a later restore, each with its own freshly re-parsed
+    /// `ManifestIndex`). So path templates are sorted by their template
+    /// string here before resolving, making the output order deterministic
+    /// and stable across separate parses of the same manifest content,
+    /// regardless of `HashMap` seeding.
     pub fn resolve_existing_paths(&self, appid: &str, ctx: &PlaceholderCtx) -> Vec<PathBuf> {
         let Some(entry) = self.by_appid.get(appid) else {
             return Vec::new();
         };
 
+        let install_root = install_root_path(ctx);
+
+        let mut templates: Vec<&String> = entry.files.keys().collect();
+        templates.sort();
+
         let mut resolved = Vec::new();
-        for (template, file_entry) in &entry.files {
+        for template in templates {
+            let file_entry = &entry.files[template];
             if !applies_to_current_os(&file_entry.when) {
                 continue;
             }
@@ -150,6 +167,16 @@ impl ManifestIndex {
             let Some(target) = existing_backup_target(&candidate) else {
                 continue;
             };
+            // A manifest entry should always name a subdirectory or file
+            // within the game's install, never the install root itself —
+            // reject the (degenerate, but possible via a bare `<base>`
+            // template or a not-found candidate whose parent fallback lands
+            // exactly on it) case where the resolved target is the whole
+            // install directory, which would zip the entire game install on
+            // every backup.
+            if target == install_root {
+                continue;
+            }
             if !resolved.contains(&target) {
                 resolved.push(target);
             }
@@ -211,11 +238,7 @@ fn resolve_template(template: &str, ctx: &PlaceholderCtx) -> Option<PathBuf> {
 fn resolve_placeholder(token: &str, ctx: &PlaceholderCtx) -> Option<String> {
     match token {
         "home" => home_dir(),
-        "base" => Some(format!(
-            "{}/steamapps/common/{}",
-            ctx.library_path.trim_end_matches(['/', '\\']),
-            ctx.installdir
-        )),
+        "base" => Some(install_root_path(ctx).to_string_lossy().into_owned()),
         "game" => Some(ctx.installdir.clone()),
         "winAppData" => env_var("APPDATA"),
         "winLocalAppData" => env_var("LOCALAPPDATA"),
@@ -226,6 +249,18 @@ fn resolve_placeholder(token: &str, ctx: &PlaceholderCtx) -> Option<String> {
         "xdgConfig" => env_var("XDG_CONFIG_HOME").or_else(|| home_dir().map(|h| format!("{h}/.config"))),
         _ => None,
     }
+}
+
+/// The game's own install-directory path — what the `<base>` placeholder
+/// expands to. Pulled out as its own function so [`ManifestIndex::resolve_existing_paths`]
+/// can compute it once to detect (and reject) a resolved candidate that is
+/// exactly the install root itself, rather than a subpath within it.
+fn install_root_path(ctx: &PlaceholderCtx) -> PathBuf {
+    PathBuf::from(format!(
+        "{}/steamapps/common/{}",
+        ctx.library_path.trim_end_matches(['/', '\\']),
+        ctx.installdir
+    ))
 }
 
 fn home_dir() -> Option<String> {
@@ -266,7 +301,16 @@ fn existing_backup_target(candidate: &Path) -> Option<PathBuf> {
 /// failed refresh (e.g. offline) leaves the previous cache untouched
 /// rather than clearing it.
 pub async fn fetch_and_cache(app: &AppHandle) -> Result<String, String> {
-    let response = reqwest::get(MANIFEST_URL)
+    // An explicit timeout so a remote host that hangs after connecting
+    // (rather than failing outright) can't leave this future unresolved
+    // forever.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|err| format!("failed to build HTTP client for save-path manifest fetch: {err}"))?;
+    let response = client
+        .get(MANIFEST_URL)
+        .send()
         .await
         .map_err(|err| format!("failed to fetch save-path manifest: {err}"))?
         .error_for_status()
@@ -463,6 +507,63 @@ mod tests {
         let ctx = ctx_for(library.path(), "FixtureGame");
 
         assert_eq!(index.resolve_existing_paths("123", &ctx), vec![save_dir]);
+    }
+
+    #[test]
+    fn multi_path_resolution_order_is_deterministic_across_separate_parses() {
+        let library = tempdir().expect("tempdir");
+        let base = library.path().join("steamapps/common/FixtureGame");
+        let dir_a = base.join("aaa");
+        let dir_z = base.join("zzz");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_z).unwrap();
+
+        let os = current_os_tag();
+        let yaml = fixture_yaml(
+            "123",
+            &format!(
+                "    \"<base>/zzz\":\n      when:\n        - os: {os}\n    \"<base>/aaa\":\n      when:\n        - os: {os}\n"
+            ),
+        );
+
+        // Two independent parses of the same manifest content, simulating
+        // two separate app-start sessions each with their own freshly
+        // seeded HashMap iteration order.
+        let index1 = ManifestIndex::parse(&yaml).unwrap();
+        let index2 = ManifestIndex::parse(&yaml).unwrap();
+        let ctx = ctx_for(library.path(), "FixtureGame");
+
+        let resolved1 = index1.resolve_existing_paths("123", &ctx);
+        let resolved2 = index2.resolve_existing_paths("123", &ctx);
+
+        assert_eq!(resolved1, resolved2, "resolution order must be stable across separate parses");
+        // Sorted by template string ("<base>/aaa" < "<base>/zzz"),
+        // regardless of HashMap iteration order.
+        assert_eq!(resolved1, vec![dir_a, dir_z]);
+    }
+
+    #[test]
+    fn candidate_resolving_to_install_root_itself_is_excluded() {
+        let library = tempdir().expect("tempdir");
+        let install_root = library.path().join("steamapps/common/FixtureGame");
+        let save_dir = install_root.join("saves");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let os = current_os_tag();
+        let yaml = fixture_yaml(
+            "123",
+            &format!(
+                "    \"<base>\":\n      when:\n        - os: {os}\n    \"<base>/saves\":\n      when:\n        - os: {os}\n"
+            ),
+        );
+        let index = ManifestIndex::parse(&yaml).unwrap();
+        let ctx = ctx_for(library.path(), "FixtureGame");
+
+        let resolved = index.resolve_existing_paths("123", &ctx);
+        // The `<base>` template resolves exactly to the install root and
+        // must be excluded; `<base>/saves` is a real subdirectory and
+        // still resolves normally.
+        assert_eq!(resolved, vec![save_dir]);
     }
 
     #[test]

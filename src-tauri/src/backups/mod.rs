@@ -14,19 +14,53 @@
 
 pub mod index;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::paths;
+
+/// Tauri-managed, process-wide registry of per-game locks guarding a game's
+/// `backups.json` sidecar index against concurrent read-modify-write races.
+///
+/// Every mutation of a game's index (create/rename/delete, plus the
+/// pre-restore snapshot [`crate::restore::restore_backup_in`] takes
+/// internally) follows the same load-index -> mutate -> save-index shape
+/// with no locking of its own. Two such operations racing on the *same*
+/// game (e.g. a user-triggered "create backup" click firing while a restore
+/// is mid-flight taking its own pre-restore snapshot, or two rapid clicks on
+/// different rows for the same game) can interleave their read-modify-write
+/// cycles and silently drop one index entry — its archive file becomes
+/// orphaned, invisible in the UI, though still present on disk.
+///
+/// Keyed by the game's index-file path (not just its appid) so it composes
+/// cleanly if `backup_root` itself could ever change at runtime. The pure
+/// `_in` core functions (used directly by unit tests without a running
+/// Tauri app) are intentionally untouched — only the `#[tauri::command]`
+/// wrapper layer acquires this lock, mirroring how [`crate::savepaths::ManifestCache`]
+/// is Tauri-managed state alongside its own pure core functions.
+#[derive(Default)]
+pub struct BackupIndexLocks(Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>);
+
+impl BackupIndexLocks {
+    /// Returns the lock guarding `game_dir`'s index file, creating a fresh
+    /// one the first time this game is touched in this process.
+    pub(crate) fn lock_for(&self, game_dir: &Path) -> Arc<Mutex<()>> {
+        let key = index::index_path(game_dir);
+        let mut registry = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+}
 
 /// One backup's metadata, as recorded in a game's `backups.json` index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,10 +325,13 @@ fn sanitize_component(name: &str) -> String {
 #[tauri::command]
 pub fn create_backup(
     app: AppHandle,
+    locks: State<BackupIndexLocks>,
     appid: String,
     source_paths: Vec<String>,
 ) -> Result<BackupEntry, String> {
     let backup_root = paths::backup_root_dir(&app)?;
+    let lock = locks.lock_for(&game_backup_dir(&backup_root, &appid));
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     create_backup_in(&backup_root, &appid, &source_paths)
 }
 
@@ -309,18 +346,28 @@ pub fn list_backups(app: AppHandle, appid: String) -> Result<Vec<BackupEntry>, S
 #[tauri::command]
 pub fn rename_backup(
     app: AppHandle,
+    locks: State<BackupIndexLocks>,
     appid: String,
     id: String,
     label: Option<String>,
 ) -> Result<(), String> {
     let backup_root = paths::backup_root_dir(&app)?;
+    let lock = locks.lock_for(&game_backup_dir(&backup_root, &appid));
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     rename_backup_in(&backup_root, &appid, &id, label)
 }
 
 /// Tauri command: deletes one of `appid`'s backups (archive + index entry).
 #[tauri::command]
-pub fn delete_backup(app: AppHandle, appid: String, id: String) -> Result<(), String> {
+pub fn delete_backup(
+    app: AppHandle,
+    locks: State<BackupIndexLocks>,
+    appid: String,
+    id: String,
+) -> Result<(), String> {
     let backup_root = paths::backup_root_dir(&app)?;
+    let lock = locks.lock_for(&game_backup_dir(&backup_root, &appid));
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     delete_backup_in(&backup_root, &appid, &id)
 }
 
@@ -563,6 +610,50 @@ mod tests {
                 || err.to_lowercase().contains("denied")
                 || err.contains("failed to create backup directory"),
             "expected a clear permission-denied style error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn concurrent_creates_for_same_game_serialized_by_lock_dont_drop_entries() {
+        // `create_backup_in` itself does an unsynchronized load-modify-save
+        // of the index file; without a lock serializing callers, two
+        // concurrent calls racing on the same game can interleave their
+        // read-modify-write cycles and silently drop one index entry. This
+        // exercises the lock the `#[tauri::command]` wrapper layer now
+        // acquires (`BackupIndexLocks`), directly against the pure `_in`
+        // function, to confirm the serialization itself is correct.
+        let backup_root = tempdir().unwrap();
+        let save_dir = tempdir().unwrap();
+        write_file(&save_dir.path().join("save.dat"), "data");
+        let source = save_dir.path().to_string_lossy().into_owned();
+
+        let locks = std::sync::Arc::new(BackupIndexLocks::default());
+        let game_dir = game_backup_dir(backup_root.path(), "123");
+
+        const CONCURRENT_CREATES: usize = 8;
+        let handles: Vec<_> = (0..CONCURRENT_CREATES)
+            .map(|_| {
+                let locks = std::sync::Arc::clone(&locks);
+                let backup_root_path = backup_root.path().to_path_buf();
+                let game_dir = game_dir.clone();
+                let source = source.clone();
+                std::thread::spawn(move || {
+                    let lock = locks.lock_for(&game_dir);
+                    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    create_backup_in(&backup_root_path, "123", &[source]).unwrap();
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let listed = list_backups_in(backup_root.path(), "123").unwrap();
+        assert_eq!(
+            listed.len(),
+            CONCURRENT_CREATES,
+            "expected every concurrent create to be recorded with none dropped by a lost update: {listed:?}"
         );
     }
 }

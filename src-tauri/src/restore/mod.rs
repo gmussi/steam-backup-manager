@@ -31,13 +31,13 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 use uuid::Uuid;
 use zip::ZipArchive;
 
 use crate::backups::{
     archive_path_for, create_backup_in, find_backup_index, game_backup_dir, index as backup_index,
-    parse_index_prefix, rename_backup_in,
+    parse_index_prefix, rename_backup_in, BackupIndexLocks,
 };
 use crate::paths;
 
@@ -113,14 +113,23 @@ pub fn restore_backup_in(
 /// (the frontend passes the current live resolution from
 /// [`crate::savepaths::resolve_save_paths`], in the same order it would be
 /// passed to [`crate::backups::create_backup`]).
+///
+/// Acquires the same per-game [`BackupIndexLocks`] lock `create_backup`/
+/// `rename_backup`/`delete_backup` use, for the whole restore — which
+/// itself calls [`create_backup_in`] (the pre-restore snapshot) and
+/// [`rename_backup_in`] internally — so a concurrent command touching this
+/// game's index can't interleave with either of those and drop an entry.
 #[tauri::command]
 pub fn restore_backup(
     app: AppHandle,
+    locks: State<BackupIndexLocks>,
     appid: String,
     id: String,
     live_save_paths: Vec<String>,
 ) -> Result<(), String> {
     let backup_root = paths::backup_root_dir(&app)?;
+    let lock = locks.lock_for(&game_backup_dir(&backup_root, &appid));
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     restore_backup_in(&backup_root, &appid, &id, &live_save_paths)
 }
 
@@ -356,12 +365,16 @@ fn swap_dir_into_place(live_path: &Path, temp_dir: &Path) -> Result<(), String> 
                 )
             })?;
         }
-        std::fs::rename(temp_dir, live_path).map_err(|err| {
-            format!(
+        if let Err(err) = std::fs::rename(temp_dir, live_path) {
+            // Matches the cleanup the live_path-already-exists branch below
+            // does on the equivalent failure — otherwise the temp directory
+            // is leaked on disk.
+            let _ = std::fs::remove_dir_all(temp_dir);
+            return Err(format!(
                 "failed to move restored data into {}: {err}",
                 live_path.display()
-            )
-        })?;
+            ));
+        }
         return Ok(());
     }
 
@@ -576,6 +589,41 @@ mod tests {
         let err =
             restore_backup_in(backup_root.path(), "123", "does-not-exist", &[live_path]).unwrap_err();
         assert!(err.contains("does-not-exist"), "error should name the id: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_is_cleaned_up_when_rename_into_new_live_path_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // live_path doesn't exist yet, but its parent does and is made
+        // read-only, so create_dir_all(parent) is a no-op (already exists)
+        // while the final rename into live_path fails for lack of write
+        // permission on its destination directory.
+        let readonly_parent = tempdir().unwrap();
+        std::fs::set_permissions(readonly_parent.path(), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        let live_path = readonly_parent.path().join("never-launched-yet");
+        assert!(!live_path.exists());
+
+        let temp_parent = tempdir().unwrap();
+        let temp_dir = temp_parent.path().join("staged");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        write_file(&temp_dir.join("save.dat"), "staged-data");
+
+        let result = swap_dir_into_place(&live_path, &temp_dir);
+
+        // Restore permissions so the tempdir can be cleaned up regardless
+        // of the assertion outcome.
+        std::fs::set_permissions(readonly_parent.path(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        assert!(result.is_err(), "expected the rename into a read-only directory to fail");
+        assert!(
+            !temp_dir.exists(),
+            "temp directory should be cleaned up after a failed rename, but still exists at {}",
+            temp_dir.display()
+        );
     }
 
     #[test]

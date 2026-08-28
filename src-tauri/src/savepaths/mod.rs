@@ -102,39 +102,11 @@ fn to_strings(paths: Vec<PathBuf>) -> Vec<String> {
         .collect()
 }
 
-/// Loads whatever's on disk under `config_dir` (persisted override, cached
-/// manifest) and runs [`resolve`] against it. Pulled out of the
-/// `#[tauri::command]` wrapper below so it's directly unit-testable without
-/// a running Tauri app (tests pass a tempdir in place of the real app-data
-/// config directory).
-///
-/// [`resolve_save_paths`] itself no longer calls this directly — it needs
-/// to source the manifest index from the [`ManifestCache`] instead of
-/// reparsing it here — so outside of tests this function is intentionally
-/// unused; `allow(dead_code)` keeps it (and its direct unit-test coverage)
-/// around anyway.
-#[allow(dead_code)]
-pub fn resolve_from_config_dir(
-    config_dir: &Path,
-    appid: &str,
-    ctx: &PlaceholderCtx,
-) -> Result<SavePathResolution, String> {
-    let manual_override = overrides::get_override(config_dir, appid)?;
-
-    let manifest_index = match manifest::load_cached(config_dir)? {
-        Some(yaml) => Some(ManifestIndex::parse(&yaml)?),
-        None => None,
-    };
-
-    Ok(resolve(appid, ctx, manual_override, manifest_index.as_ref()))
-}
-
 /// Returns the cached parsed manifest index, populating it from the on-disk
 /// cache first if this is the first call since app start (or since the
 /// last [`refresh_manifest`] invalidated it). Leaves the cache as `None`
-/// (not an error) when no manifest has ever been successfully fetched, the
-/// same case [`resolve_from_config_dir`] handles by treating the manifest
-/// as absent.
+/// (not an error) when no manifest has ever been successfully fetched —
+/// [`resolve`] treats an absent manifest index the same as an empty one.
 fn cached_manifest_index<'a>(
     cache: &'a ManifestCache,
     config_dir: &Path,
@@ -220,28 +192,25 @@ mod tests {
 
     #[test]
     fn no_cache_and_no_override_reports_no_mapping() {
-        let dir = tempdir().expect("tempdir");
-        let result = resolve_from_config_dir(dir.path(), "123", &ctx()).unwrap();
+        let result = resolve("123", &ctx(), None, None);
         assert_eq!(result.source, SavePathSource::None);
         assert!(result.paths.is_empty());
     }
 
     #[test]
     fn appid_absent_from_manifest_reports_no_mapping() {
-        let dir = tempdir().expect("tempdir");
         let yaml = format!(
             "\"Some Other Game\":\n  steam:\n    id: 999\n  files:\n    \"<base>/saves\":\n      when:\n        - os: {}\n",
             manifest::current_os_tag()
         );
-        manifest::write_cache(dir.path(), &yaml).unwrap();
+        let index = ManifestIndex::parse(&yaml).unwrap();
 
-        let result = resolve_from_config_dir(dir.path(), "123", &ctx()).unwrap();
+        let result = resolve("123", &ctx(), None, Some(&index));
         assert_eq!(result.source, SavePathSource::None);
     }
 
     #[test]
     fn manual_override_wins_even_when_manifest_entry_also_exists() {
-        let dir = tempdir().expect("tempdir");
         let library = tempdir().expect("tempdir");
         let ctx = PlaceholderCtx {
             library_path: library.path().to_string_lossy().into_owned(),
@@ -257,23 +226,25 @@ mod tests {
             "\"Fixture Game\":\n  steam:\n    id: 123\n  files:\n    \"<base>/saves\":\n      when:\n        - os: {}\n",
             manifest::current_os_tag()
         );
-        manifest::write_cache(dir.path(), &yaml).unwrap();
+        let index = ManifestIndex::parse(&yaml).unwrap();
 
-        overrides::set_override(dir.path(), "123", &["/manually/chosen/path".to_string()]).unwrap();
+        let manual_override = Some(vec![PathBuf::from("/manually/chosen/path")]);
 
-        let result = resolve_from_config_dir(dir.path(), "123", &ctx).unwrap();
+        let result = resolve("123", &ctx, manual_override, Some(&index));
         assert_eq!(result.source, SavePathSource::Manual);
         assert_eq!(result.paths, vec!["/manually/chosen/path".to_string()]);
     }
 
     #[test]
-    fn setting_override_via_command_path_then_resolving_returns_it() {
-        // Exercises the same non-command functions the Tauri commands
-        // delegate to, end to end: set an override, then resolve.
-        let dir = tempdir().expect("tempdir");
-        overrides::set_override(dir.path(), "456", &["/picked/by/user".to_string()]).unwrap();
+    fn manual_override_returns_it_when_no_manifest_present() {
+        // Same scenario the old disk-round-trip test covered (set an
+        // override, then resolve returns it) — exercised directly against
+        // the production decision function instead of through
+        // config-dir/disk plumbing, which is already covered by
+        // `overrides::tests::set_then_get_round_trips`.
+        let manual_override = Some(vec![PathBuf::from("/picked/by/user")]);
 
-        let result = resolve_from_config_dir(dir.path(), "456", &ctx()).unwrap();
+        let result = resolve("456", &ctx(), manual_override, None);
         assert_eq!(result.source, SavePathSource::Manual);
         assert_eq!(result.paths, vec!["/picked/by/user".to_string()]);
     }

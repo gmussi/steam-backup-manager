@@ -8,6 +8,7 @@ mod steam;
 #[cfg(test)]
 mod test_support;
 
+use backups::BackupIndexLocks;
 use savepaths::ManifestCache;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -19,6 +20,7 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_persisted_scope::init())
         .manage(ManifestCache::default())
+        .manage(BackupIndexLocks::default())
         .invoke_handler(tauri::generate_handler![
             paths::get_app_data_dir,
             config::get_backup_root,
