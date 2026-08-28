@@ -59,12 +59,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           missing=()
-          [ -z "$APPLE_CERTIFICATE" ] && missing+=("APPLE_CERTIFICATE")
-          [ -z "$APPLE_CERTIFICATE_PASSWORD" ] && missing+=("APPLE_CERTIFICATE_PASSWORD")
-          [ -z "$APPLE_SIGNING_IDENTITY" ] && missing+=("APPLE_SIGNING_IDENTITY")
-          [ -z "$APPLE_ID" ] && missing+=("APPLE_ID")
-          [ -z "$APPLE_PASSWORD" ] && missing+=("APPLE_PASSWORD")
-          [ -z "$APPLE_TEAM_ID" ] && missing+=("APPLE_TEAM_ID")
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -z "${!name}" ] && missing+=("$name")
+          done
 
           if [ ${#missing[@]} -gt 0 ]; then
             printf '%s\n' "${missing[@]}" | while read -r name; do

@@ -5,9 +5,10 @@ code-signed, notarized macOS installer (and an unsigned Windows installer)
 every time you push a version tag. Do these steps once; after that, cutting a
 release is just pushing a tag.
 
-Windows builds ship unsigned in this iteration — a Windows code-signing
-certificate needs HSM-backed storage (e.g. Azure Key Vault), which is out of
-scope for now. See the plan's Scope Boundaries for details.
+Windows builds ship unsigned. Windows code-signing certificates now require
+HSM-backed storage (e.g. Azure Key Vault) rather than an exportable file, which
+this setup doesn't use yet — add it later if Windows signing becomes a
+priority.
 
 ## 1. Confirm your Apple Developer Program membership and find your Team ID
 
