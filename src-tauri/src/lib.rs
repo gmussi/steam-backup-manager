@@ -1,4 +1,6 @@
+mod config;
 mod paths;
+mod savepaths;
 mod steam;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -18,7 +20,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             paths::get_app_data_dir,
-            steam::list_installed_games
+            steam::list_installed_games,
+            savepaths::resolve_save_paths,
+            savepaths::set_manual_save_path_override,
+            savepaths::refresh_manifest
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
