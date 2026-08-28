@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use super::BackupEntry;
+use crate::json_store::{load_json_or_default, save_json_pretty};
 
 /// Name of the JSON sidecar index file within a game's backup directory.
 const INDEX_FILE_NAME: &str = "backups.json";
@@ -21,22 +22,10 @@ pub fn index_path(game_dir: &Path) -> PathBuf {
 /// (not an error) when no index file exists yet — e.g. before that game's
 /// first backup.
 pub fn load_index(game_dir: &Path) -> Result<Vec<BackupEntry>, String> {
-    let path = index_path(game_dir);
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-
-    let data = std::fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read backup index at {}: {err}", path.display()))?;
-    serde_json::from_str(&data)
-        .map_err(|err| format!("failed to parse backup index at {}: {err}", path.display()))
+    load_json_or_default(&index_path(game_dir), "backup index")
 }
 
 /// Overwrites the index file for a game's backup directory with `entries`.
 pub fn save_index(game_dir: &Path, entries: &[BackupEntry]) -> Result<(), String> {
-    let path = index_path(game_dir);
-    let data = serde_json::to_string_pretty(entries)
-        .map_err(|err| format!("failed to serialize backup index: {err}"))?;
-    std::fs::write(&path, data)
-        .map_err(|err| format!("failed to write backup index at {}: {err}", path.display()))
+    save_json_pretty(&index_path(game_dir), entries, "backup index")
 }

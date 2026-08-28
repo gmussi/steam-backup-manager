@@ -23,12 +23,23 @@ pub mod manifest;
 pub mod overrides;
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 
 use crate::config;
 use manifest::{ManifestIndex, PlaceholderCtx};
+
+/// Tauri-managed cache of the parsed [`ManifestIndex`], so [`resolve_save_paths`]
+/// doesn't have to reload and reparse the whole (large) manifest YAML from
+/// disk on every call — worthwhile since it's typically called once per
+/// installed game. Populated lazily on first use (see
+/// [`cached_manifest_index`]) and cleared by [`refresh_manifest`] whenever
+/// it writes a fresh cache file, so the next resolution reparses instead of
+/// serving a stale index.
+#[derive(Default)]
+pub struct ManifestCache(Mutex<Option<ManifestIndex>>);
 
 /// Where a [`SavePathResolution`]'s paths came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -96,6 +107,13 @@ fn to_strings(paths: Vec<PathBuf>) -> Vec<String> {
 /// `#[tauri::command]` wrapper below so it's directly unit-testable without
 /// a running Tauri app (tests pass a tempdir in place of the real app-data
 /// config directory).
+///
+/// [`resolve_save_paths`] itself no longer calls this directly — it needs
+/// to source the manifest index from the [`ManifestCache`] instead of
+/// reparsing it here — so outside of tests this function is intentionally
+/// unused; `allow(dead_code)` keeps it (and its direct unit-test coverage)
+/// around anyway.
+#[allow(dead_code)]
 pub fn resolve_from_config_dir(
     config_dir: &Path,
     appid: &str,
@@ -111,6 +129,28 @@ pub fn resolve_from_config_dir(
     Ok(resolve(appid, ctx, manual_override, manifest_index.as_ref()))
 }
 
+/// Returns the cached parsed manifest index, populating it from the on-disk
+/// cache first if this is the first call since app start (or since the
+/// last [`refresh_manifest`] invalidated it). Leaves the cache as `None`
+/// (not an error) when no manifest has ever been successfully fetched, the
+/// same case [`resolve_from_config_dir`] handles by treating the manifest
+/// as absent.
+fn cached_manifest_index<'a>(
+    cache: &'a ManifestCache,
+    config_dir: &Path,
+) -> Result<std::sync::MutexGuard<'a, Option<ManifestIndex>>, String> {
+    let mut guard = cache
+        .0
+        .lock()
+        .map_err(|_| "save-path manifest cache lock was poisoned".to_string())?;
+    if guard.is_none() {
+        if let Some(yaml) = manifest::load_cached(config_dir)? {
+            *guard = Some(ManifestIndex::parse(&yaml)?);
+        }
+    }
+    Ok(guard)
+}
+
 /// Tauri command: resolves save-data path(s) for a game.
 ///
 /// `library_path` and `installdir` come from the game's [`crate::steam::InstalledGame`]
@@ -118,6 +158,7 @@ pub fn resolve_from_config_dir(
 #[tauri::command]
 pub fn resolve_save_paths(
     app: AppHandle,
+    cache: State<ManifestCache>,
     appid: String,
     library_path: String,
     installdir: String,
@@ -127,7 +168,11 @@ pub fn resolve_save_paths(
         library_path,
         installdir,
     };
-    resolve_from_config_dir(&config_dir, &appid, &ctx)
+
+    let manual_override = overrides::get_override(&config_dir, &appid)?;
+    let manifest_index = cached_manifest_index(&cache, &config_dir)?;
+
+    Ok(resolve(&appid, &ctx, manual_override, manifest_index.as_ref()))
 }
 
 /// Tauri command: persists a manually-confirmed save-path override for
@@ -147,9 +192,18 @@ pub fn set_manual_save_path_override(
 /// cache ("Refresh game data" in the UI). On failure (e.g. offline) the
 /// previous cache is left untouched, so [`resolve_save_paths`] keeps
 /// working off the last successfully fetched copy.
+///
+/// On success, clears the in-memory [`ManifestCache`] so the next
+/// [`resolve_save_paths`] call reparses the freshly-fetched manifest
+/// instead of continuing to serve the previously cached one.
 #[tauri::command]
-pub async fn refresh_manifest(app: AppHandle) -> Result<(), String> {
-    manifest::fetch_and_cache(&app).await.map(|_yaml| ())
+pub async fn refresh_manifest(app: AppHandle, cache: State<'_, ManifestCache>) -> Result<(), String> {
+    manifest::fetch_and_cache(&app).await.map(|_yaml| ())?;
+    *cache
+        .0
+        .lock()
+        .map_err(|_| "save-path manifest cache lock was poisoned".to_string())? = None;
+    Ok(())
 }
 
 #[cfg(test)]

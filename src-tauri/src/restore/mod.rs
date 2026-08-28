@@ -26,7 +26,7 @@
 //! frontend's already-resolved live save path(s) as input rather than
 //! calling [`crate::savepaths`] itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -35,8 +35,15 @@ use tauri::AppHandle;
 use uuid::Uuid;
 use zip::ZipArchive;
 
-use crate::backups::{create_backup_in, list_backups_in, rename_backup_in};
+use crate::backups::{
+    archive_path_for, create_backup_in, find_backup_index, game_backup_dir, index as backup_index,
+    parse_index_prefix, rename_backup_in,
+};
 use crate::paths;
+
+/// Label prefix applied to the automatic pre-restore snapshot (R8), so it's
+/// easy to spot in the backup list.
+const PRE_RESTORE_LABEL_PREFIX: &str = "pre-restore-";
 
 /// One archive's data, staged into a fresh temp directory and ready to be
 /// swapped into place over its corresponding live save path.
@@ -76,13 +83,11 @@ pub fn restore_backup_in(
     id: &str,
     live_save_paths: &[String],
 ) -> Result<(), String> {
-    let entries = list_backups_in(backup_root, appid)?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or_else(|| format!("no backup found with id \"{id}\" for app {appid}"))?;
+    let game_dir = game_backup_dir(backup_root, appid);
+    let entries = backup_index::load_index(&game_dir)?;
+    find_backup_index(&entries, appid, id)?;
 
-    let archive_path = PathBuf::from(&entry.archive_path);
+    let archive_path = archive_path_for(backup_root, appid, id);
     if !archive_path.is_file() {
         return Err(format!(
             "backup archive for id \"{id}\" is missing at {}",
@@ -97,7 +102,7 @@ pub fn restore_backup_in(
         backup_root,
         appid,
         &snapshot.id,
-        Some(format!("pre-restore-{}", snapshot.created_at)),
+        Some(format!("{PRE_RESTORE_LABEL_PREFIX}{}", snapshot.created_at)),
     )?;
 
     let staged = stage_archive_into_temp_dirs(&archive_path, live_save_paths)?;
@@ -119,12 +124,13 @@ pub fn restore_backup(
     restore_backup_in(&backup_root, &appid, &id, &live_save_paths)
 }
 
-/// Opens `archive_path` and extracts each top-level `<index>-...` folder
-/// into its own fresh temp directory (a sibling of
-/// `live_save_paths[index]`), stripping the `<index>-<basename>/` prefix so
-/// files land at the temp dir's root. Nothing at any live path is touched
-/// here — on any failure, the temp directories created so far are removed
-/// and the error is returned, leaving live data untouched.
+/// Opens `archive_path`, creates one fresh temp directory per top-level
+/// `<index>-...` folder present (each a sibling of its corresponding
+/// `live_save_paths[index]`), and extracts the whole archive into them in a
+/// single pass over its entries (rather than one pass per prefix). Nothing
+/// at any live path is touched here — on any failure, the temp directories
+/// created so far are removed and the error is returned, leaving live data
+/// untouched.
 fn stage_archive_into_temp_dirs(
     archive_path: &Path,
     live_save_paths: &[String],
@@ -153,8 +159,8 @@ fn stage_archive_into_temp_dirs(
     }
 
     let mut staged = Vec::new();
-    for (index, prefix) in &prefixes {
-        let index = *index;
+    let mut temp_dir_by_index = HashMap::new();
+    for (&index, _prefix) in &prefixes {
         let live_path = PathBuf::from(&live_save_paths[index]);
         let temp_dir = PathBuf::from(format!(
             "{}.restoring-{}",
@@ -162,20 +168,30 @@ fn stage_archive_into_temp_dirs(
             Uuid::new_v4()
         ));
 
-        if let Err(err) = extract_prefix_into(&mut archive, prefix, &temp_dir) {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Err(err) = std::fs::create_dir_all(&temp_dir) {
             for prior in &staged {
                 let prior: &StagedRestore = prior;
                 let _ = std::fs::remove_dir_all(&prior.temp_dir);
             }
-            return Err(err);
+            return Err(format!(
+                "failed to create temporary restore directory {}: {err}",
+                temp_dir.display()
+            ));
         }
 
+        temp_dir_by_index.insert(index, temp_dir.clone());
         staged.push(StagedRestore {
             index,
             live_path,
             temp_dir,
         });
+    }
+
+    if let Err(err) = extract_archive_into_staged_dirs(&mut archive, &prefixes, &temp_dir_by_index) {
+        for item in &staged {
+            let _ = std::fs::remove_dir_all(&item.temp_dir);
+        }
+        return Err(err);
     }
 
     Ok(staged)
@@ -200,42 +216,63 @@ fn top_level_index_prefixes<R: Read + Seek>(
         let Some(first_component) = name.split('/').next().filter(|c| !c.is_empty()) else {
             continue;
         };
-        if let Some((index_str, _rest)) = first_component.split_once('-') {
-            if let Ok(index) = index_str.parse::<usize>() {
-                prefixes
-                    .entry(index)
-                    .or_insert_with(|| first_component.to_string());
-            }
+        if let Some(index) = parse_index_prefix(first_component) {
+            prefixes
+                .entry(index)
+                .or_insert_with(|| first_component.to_string());
         }
     }
     Ok(prefixes)
 }
 
-/// Extracts every entry under `<prefix>/` in `archive` into `temp_dir`,
-/// stripping the `<prefix>/` portion so the temp dir's root matches the
-/// original save folder's relative structure.
-fn extract_prefix_into<R: Read + Seek>(
+/// Single pass over every entry in `archive`: for each one, determines
+/// (from its raw name) which `<index>-...` prefix — if any, per `prefixes`
+/// — it belongs to, and if so extracts it directly into that prefix's
+/// pre-created temp directory (`temp_dir_by_index`), replacing the O(number
+/// of prefixes × archive entries) cost of extracting each prefix with its
+/// own full archive scan with a single O(archive entries) scan.
+///
+/// Before building a destination path from an entry that matches a known
+/// prefix, its name is validated via [`zip::read::ZipFile::enclosed_name`],
+/// which rejects absolute paths and any path that would resolve outside the
+/// archive root (e.g. via `..` components) — protecting against a
+/// malformed or hostile archive, though every archive this module ever
+/// reads (produced by [`crate::backups::create_backup_in`]) already
+/// satisfies it.
+fn extract_archive_into_staged_dirs<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
-    prefix: &str,
-    temp_dir: &Path,
+    prefixes: &BTreeMap<usize, String>,
+    temp_dir_by_index: &HashMap<usize, PathBuf>,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(temp_dir).map_err(|err| {
-        format!(
-            "failed to create temporary restore directory {}: {err}",
-            temp_dir.display()
-        )
-    })?;
-
-    let folder_prefix = format!("{prefix}/");
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|err| format!("failed to read entry {i} in backup archive: {err}"))?;
+
         let name = entry.name().to_string();
-        let Some(relative) = name.strip_prefix(&folder_prefix) else {
+        let Some(first_component) = name.split('/').next().filter(|c| !c.is_empty()) else {
             continue;
         };
-        if relative.is_empty() {
+        let Some(index) = parse_index_prefix(first_component) else {
+            continue;
+        };
+        // Only the one prefix string recorded for this index (the first
+        // one `top_level_index_prefixes` saw) is extracted, matching the
+        // per-prefix extraction this replaces.
+        if prefixes.get(&index).map(String::as_str) != Some(first_component) {
+            continue;
+        }
+        let Some(temp_dir) = temp_dir_by_index.get(&index) else {
+            continue;
+        };
+
+        let Some(enclosed) = entry.enclosed_name() else {
+            return Err(format!(
+                "backup archive entry {name:?} has an unsafe path and was rejected"
+            ));
+        };
+        let relative = enclosed.strip_prefix(first_component).unwrap_or(&enclosed);
+        if relative.as_os_str().is_empty() {
             // The folder entry for the prefix itself; temp_dir already
             // exists.
             continue;
@@ -373,14 +410,10 @@ fn swap_dir_into_place(live_path: &Path, temp_dir: &Path) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::backups::list_backups_in;
+    use crate::test_support::write_file;
     use std::collections::BTreeMap as StdBTreeMap;
     use tempfile::tempdir;
     use walkdir::WalkDir;
-
-    fn write_file(path: &Path, contents: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, contents).unwrap();
-    }
 
     /// Snapshots a directory's file contents (relative path -> contents)
     /// so two directory trees can be compared for exact equality,
@@ -474,7 +507,7 @@ mod tests {
                 entry
                     .label
                     .as_deref()
-                    .is_some_and(|label| label.starts_with("pre-restore-"))
+                    .is_some_and(|label| label.starts_with(PRE_RESTORE_LABEL_PREFIX))
             })
             .collect();
         assert_eq!(
@@ -493,7 +526,7 @@ mod tests {
         let live_path = live_dir.path().to_string_lossy().into_owned();
 
         let backup = create_backup_in(backup_root.path(), "123", &[live_path.clone()]).unwrap();
-        std::fs::remove_file(&backup.archive_path).unwrap();
+        std::fs::remove_file(archive_path_for(backup_root.path(), "123", &backup.id)).unwrap();
 
         let before = snapshot_dir(live_dir.path());
         let before_index_len = list_backups_in(backup_root.path(), "123").unwrap().len();
@@ -575,7 +608,7 @@ mod tests {
                 entry
                     .label
                     .as_deref()
-                    .is_some_and(|label| label.starts_with("pre-restore-"))
+                    .is_some_and(|label| label.starts_with(PRE_RESTORE_LABEL_PREFIX))
             })
             .expect("pre-restore snapshot should exist");
 

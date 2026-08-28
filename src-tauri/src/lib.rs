@@ -1,9 +1,14 @@
 mod backups;
 mod config;
+mod json_store;
 mod paths;
 mod restore;
 mod savepaths;
 mod steam;
+#[cfg(test)]
+mod test_support;
+
+use savepaths::ManifestCache;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -19,6 +24,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_persisted_scope::init())
+        .manage(ManifestCache::default())
         .invoke_handler(tauri::generate_handler![
             greet,
             paths::get_app_data_dir,

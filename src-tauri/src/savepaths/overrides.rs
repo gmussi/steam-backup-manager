@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::json_store::{load_json_or_default, save_json_pretty};
+
 const OVERRIDES_FILE: &str = "save_path_overrides.json";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,21 +42,11 @@ fn overrides_path(config_dir: &Path) -> PathBuf {
 }
 
 fn read_all(config_dir: &Path) -> Result<OverridesFile, String> {
-    let path = overrides_path(config_dir);
-    if !path.is_file() {
-        return Ok(OverridesFile::default());
-    }
-    let contents = std::fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read save-path overrides: {err}"))?;
-    serde_json::from_str(&contents)
-        .map_err(|err| format!("failed to parse save-path overrides: {err}"))
+    load_json_or_default(&overrides_path(config_dir), "save-path overrides")
 }
 
 fn write_all(config_dir: &Path, overrides: &OverridesFile) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(overrides)
-        .map_err(|err| format!("failed to serialize save-path overrides: {err}"))?;
-    std::fs::write(overrides_path(config_dir), json)
-        .map_err(|err| format!("failed to write save-path overrides: {err}"))
+    save_json_pretty(&overrides_path(config_dir), overrides, "save-path overrides")
 }
 
 #[cfg(test)]

@@ -42,13 +42,31 @@ pub struct BackupEntry {
     /// User-editable display label. `None` until renamed (R7). Never an
     /// empty/whitespace-only string — see [`rename_backup_in`].
     pub label: Option<String>,
-    /// Absolute path to this backup's zip archive on disk.
-    pub archive_path: String,
 }
 
 /// Directory under the backup root holding one game's archives + index.
-fn game_backup_dir(backup_root: &Path, appid: &str) -> PathBuf {
+pub(crate) fn game_backup_dir(backup_root: &Path, appid: &str) -> PathBuf {
     backup_root.join(appid)
+}
+
+/// Path to a backup's zip archive on disk — always
+/// `<backup_root>/<appid>/<id>.zip`. Computed fresh from `backup_root`
+/// rather than stored on [`BackupEntry`], so it can never drift from the
+/// truth (e.g. if the backup root is later relocated).
+pub(crate) fn archive_path_for(backup_root: &Path, appid: &str, id: &str) -> PathBuf {
+    game_backup_dir(backup_root, appid).join(format!("{id}.zip"))
+}
+
+/// Finds the position of the backup entry with `id` for `appid` within
+/// `entries`, or a clear error if none exists. Shared by
+/// [`rename_backup_in`], [`delete_backup_in`], and
+/// [`crate::restore::restore_backup_in`] so the "no backup found" message
+/// and lookup logic live in exactly one place.
+pub(crate) fn find_backup_index(entries: &[BackupEntry], appid: &str, id: &str) -> Result<usize, String> {
+    entries
+        .iter()
+        .position(|entry| entry.id == id)
+        .ok_or_else(|| format!("no backup found with id \"{id}\" for app {appid}"))
 }
 
 /// Core: zips `source_paths` into a new timestamped archive under
@@ -76,7 +94,7 @@ pub fn create_backup_in(
 
     let id = Uuid::new_v4().to_string();
     let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let archive_path = game_dir.join(format!("{id}.zip"));
+    let archive_path = archive_path_for(backup_root, appid, &id);
 
     write_zip(&archive_path, source_paths)?;
 
@@ -84,7 +102,6 @@ pub fn create_backup_in(
         id,
         created_at,
         label: None,
-        archive_path: archive_path.to_string_lossy().into_owned(),
     };
 
     let mut entries = index::load_index(&game_dir)?;
@@ -116,12 +133,8 @@ pub fn rename_backup_in(
     let game_dir = game_backup_dir(backup_root, appid);
     let mut entries = index::load_index(&game_dir)?;
 
-    let entry = entries
-        .iter_mut()
-        .find(|entry| entry.id == id)
-        .ok_or_else(|| format!("no backup found with id \"{id}\" for app {appid}"))?;
-
-    entry.label = label
+    let position = find_backup_index(&entries, appid, id)?;
+    entries[position].label = label
         .map(|label| label.trim().to_string())
         .filter(|label| !label.is_empty());
 
@@ -136,13 +149,10 @@ pub fn delete_backup_in(backup_root: &Path, appid: &str, id: &str) -> Result<(),
     let game_dir = game_backup_dir(backup_root, appid);
     let mut entries = index::load_index(&game_dir)?;
 
-    let position = entries
-        .iter()
-        .position(|entry| entry.id == id)
-        .ok_or_else(|| format!("no backup found with id \"{id}\" for app {appid}"))?;
-    let entry = entries.remove(position);
+    let position = find_backup_index(&entries, appid, id)?;
+    entries.remove(position);
 
-    let archive_path = PathBuf::from(&entry.archive_path);
+    let archive_path = archive_path_for(backup_root, appid, id);
     if archive_path.is_file() {
         std::fs::remove_file(&archive_path).map_err(|err| {
             format!(
@@ -242,7 +252,22 @@ fn zip_prefix_for(index: usize, source_path: &Path) -> String {
         .map(|name| sanitize_component(&name.to_string_lossy()))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "root".to_string());
+    format_index_prefix(index, &basename)
+}
+
+/// Formats a zip top-level `<index>-<basename>` prefix. Single source of
+/// truth for this format — [`crate::restore`] uses [`parse_index_prefix`]
+/// (the inverse) rather than re-deriving the parsing rule itself.
+pub(crate) fn format_index_prefix(index: usize, basename: &str) -> String {
     format!("{index}-{basename}")
+}
+
+/// Parses a zip top-level path component of the form `<index>-<basename>`
+/// (as produced by [`format_index_prefix`]) back into its leading `index`,
+/// or `None` if `component` isn't in that shape.
+pub(crate) fn parse_index_prefix(component: &str) -> Option<usize> {
+    let (index_str, _basename) = component.split_once('-')?;
+    index_str.parse::<usize>().ok()
 }
 
 /// Replaces anything that isn't a safe path/filename character, so a
@@ -302,16 +327,12 @@ pub fn delete_backup(app: AppHandle, appid: String, id: String) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_file;
     use std::io::Read;
     use tempfile::tempdir;
     use zip::ZipArchive;
 
-    fn write_file(path: &Path, contents: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, contents).unwrap();
-    }
-
-    fn open_archive(archive_path: &str) -> ZipArchive<File> {
+    fn open_archive(archive_path: &Path) -> ZipArchive<File> {
         let file = File::open(archive_path).expect("archive should exist");
         ZipArchive::new(file).expect("archive should be a valid zip")
     }
@@ -327,9 +348,10 @@ mod tests {
         let entry = create_backup_in(backup_root.path(), "123", &[source]).unwrap();
 
         assert!(entry.label.is_none());
-        assert!(Path::new(&entry.archive_path).is_file());
+        let archive_path = archive_path_for(backup_root.path(), "123", &entry.id);
+        assert!(archive_path.is_file());
 
-        let mut archive = open_archive(&entry.archive_path);
+        let mut archive = open_archive(&archive_path);
         let mut names: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().to_string())
             .collect();
@@ -351,7 +373,6 @@ mod tests {
         let listed = list_backups_in(backup_root.path(), "123").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, entry.id);
-        assert_eq!(listed[0].archive_path, entry.archive_path);
     }
 
     #[test]
@@ -368,7 +389,8 @@ mod tests {
         ];
         let entry = create_backup_in(backup_root.path(), "123", &sources).unwrap();
 
-        let mut archive = open_archive(&entry.archive_path);
+        let archive_path = archive_path_for(backup_root.path(), "123", &entry.id);
+        let mut archive = open_archive(&archive_path);
         let names: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().to_string())
             .collect();
@@ -390,7 +412,10 @@ mod tests {
         let second = create_backup_in(backup_root.path(), "123", &[source]).unwrap();
 
         assert_ne!(first.id, second.id);
-        assert_ne!(first.archive_path, second.archive_path);
+        assert_ne!(
+            archive_path_for(backup_root.path(), "123", &first.id),
+            archive_path_for(backup_root.path(), "123", &second.id)
+        );
 
         let listed = list_backups_in(backup_root.path(), "123").unwrap();
         assert_eq!(listed.len(), 2);
@@ -460,8 +485,8 @@ mod tests {
 
         delete_backup_in(backup_root.path(), "123", &first.id).unwrap();
 
-        assert!(!Path::new(&first.archive_path).exists());
-        assert!(Path::new(&second.archive_path).exists());
+        assert!(!archive_path_for(backup_root.path(), "123", &first.id).exists());
+        assert!(archive_path_for(backup_root.path(), "123", &second.id).exists());
 
         let listed = list_backups_in(backup_root.path(), "123").unwrap();
         assert_eq!(listed.len(), 1);
@@ -476,7 +501,7 @@ mod tests {
         let source = save_dir.path().to_string_lossy().into_owned();
         let entry = create_backup_in(backup_root.path(), "123", &[source]).unwrap();
 
-        std::fs::remove_file(&entry.archive_path).unwrap();
+        std::fs::remove_file(archive_path_for(backup_root.path(), "123", &entry.id)).unwrap();
 
         delete_backup_in(backup_root.path(), "123", &entry.id).unwrap();
 
@@ -504,7 +529,8 @@ mod tests {
         let source = empty_save_dir.path().to_string_lossy().into_owned();
         let entry = create_backup_in(backup_root.path(), "123", &[source]).unwrap();
 
-        let mut archive = open_archive(&entry.archive_path);
+        let archive_path = archive_path_for(backup_root.path(), "123", &entry.id);
+        let mut archive = open_archive(&archive_path);
         let file_entries = (0..archive.len())
             .filter(|&i| !archive.by_index(i).unwrap().is_dir())
             .count();

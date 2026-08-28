@@ -29,8 +29,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::Utc;
 use serde::{Deserialize, Deserializer};
 use tauri::AppHandle;
 
@@ -248,7 +248,7 @@ fn env_var(name: &str) -> Option<String> {
 /// folder" cases with one rule. If neither the candidate nor its immediate
 /// parent exists, the template is treated as unresolved.
 fn existing_backup_target(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_dir() || candidate.is_file() {
+    if candidate.exists() {
         return Some(candidate.to_path_buf());
     }
     match candidate.parent() {
@@ -285,10 +285,7 @@ pub(crate) fn write_cache(config_dir: &Path, yaml: &str) -> Result<(), String> {
     std::fs::write(config_dir.join(MANIFEST_CACHE_FILE), yaml)
         .map_err(|err| format!("failed to write save-path manifest cache: {err}"))?;
 
-    let fetched_at_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let fetched_at_unix = Utc::now().timestamp();
     let meta = serde_json::json!({ "fetched_at_unix": fetched_at_unix });
     std::fs::write(
         config_dir.join(MANIFEST_META_FILE),
