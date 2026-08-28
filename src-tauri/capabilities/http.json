@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "http-manifest-fetch",
+  "description": "HTTP access limited to raw.githubusercontent.com, for fetching the game save-path manifest used to resolve save-data folders.",
+  "windows": ["main"],
+  "permissions": [
+    {
+      "identifier": "http:default",
+      "allow": [{ "url": "https://raw.githubusercontent.com/*" }]
+    }
+  ]
+}
