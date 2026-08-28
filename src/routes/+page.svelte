@@ -6,6 +6,7 @@
     selectedGameStorageKey,
     type InstalledGame,
   } from "$lib/api/steam";
+  import { errorMessageOf } from "$lib/errors";
 
   type Status = "loading" | "error" | "loaded";
 
@@ -52,7 +53,7 @@
       games = await listInstalledGames();
       status = "loaded";
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = errorMessageOf(err);
       status = "error";
     }
   }

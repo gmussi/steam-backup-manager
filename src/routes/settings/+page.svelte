@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { open } from "@tauri-apps/plugin-dialog";
   import { getBackupRoot, setBackupRoot } from "$lib/api/settings";
+  import { pickFolder } from "$lib/dialog";
+  import { errorMessageOf } from "$lib/errors";
 
   type LoadStatus = "loading" | "loaded" | "error";
 
@@ -11,10 +12,6 @@
 
   let pickerBusy = $state(false);
   let changeErrorMessage = $state("");
-
-  function errorMessageOf(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
-  }
 
   async function loadBackupRoot() {
     loadStatus = "loading";
@@ -34,13 +31,12 @@
     changeErrorMessage = "";
     pickerBusy = true;
     try {
-      const selected = await open({ directory: true, multiple: false });
-      if (!selected) {
+      const picked = await pickFolder();
+      if (!picked) {
         // Dismissed without choosing a folder — leave the current root as
         // displayed/in effect.
         return;
       }
-      const picked = Array.isArray(selected) ? selected[0] : selected;
       // Don't optimistically update the displayed root — only reflect it
       // once the backend has confirmed the new location is writable and
       // persisted the change.

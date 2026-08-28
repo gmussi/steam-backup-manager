@@ -11,7 +11,7 @@ export function getBackupRoot(): Promise<string> {
 }
 
 /**
- * Changes where backups are stored on disk (R12). The backend validates
+ * Changes where backups are stored on disk. The backend validates
  * that `root` is writable before persisting the change; if it isn't, the
  * promise rejects with a clear error message and the previous root stays
  * in effect. Backups already on disk under the old root are not moved.

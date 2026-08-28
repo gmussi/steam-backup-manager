@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open } from "@tauri-apps/plugin-dialog";
   import {
     listInstalledGames,
     selectedGameStorageKey,
@@ -16,6 +15,8 @@
     type BackupEntry,
     type SavePathSource,
   } from "$lib/api/backups";
+  import { pickFolder } from "$lib/dialog";
+  import { errorMessageOf } from "$lib/errors";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -56,10 +57,6 @@
   let restoreBusy = $state(false);
   let restoreErrorMessage = $state("");
   let restoreSuccessMessage = $state("");
-
-  function errorMessageOf(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
-  }
 
   function formatTimestamp(iso: string): string {
     const date = new Date(iso);
@@ -113,6 +110,8 @@
       if (cached) {
         game = JSON.parse(cached) as InstalledGame;
         gameStatus = "loaded";
+        resolvePaths();
+        loadBackups();
         return;
       }
     } catch {
@@ -125,6 +124,8 @@
         if (found) {
           game = found;
           gameStatus = "loaded";
+          resolvePaths();
+          loadBackups();
         } else {
           gameErrorMessage = `No installed game found with app ID ${currentAppid}.`;
           gameStatus = "error";
@@ -134,13 +135,6 @@
         gameErrorMessage = errorMessageOf(err);
         gameStatus = "error";
       });
-  });
-
-  // Once the game is known, resolve its save-data path(s) automatically.
-  $effect(() => {
-    if (gameStatus === "loaded" && game) {
-      resolvePaths();
-    }
   });
 
   async function resolvePaths() {
@@ -161,7 +155,6 @@
         livePaths = result.paths;
         pathSource = result.source;
         resolveStatus = "resolved";
-        await loadBackups();
       }
     } catch (err) {
       resolveErrorMessage = errorMessageOf(err);
@@ -174,17 +167,15 @@
     pickerErrorMessage = "";
     pickerBusy = true;
     try {
-      const selected = await open({ directory: true, multiple: false });
-      if (!selected) {
+      const picked = await pickFolder();
+      if (!picked) {
         // Dismissed without choosing a folder — stay in the unresolved
         // state rather than erroring or getting stuck.
         return;
       }
-      const picked = Array.isArray(selected) ? selected[0] : selected;
       livePaths = [picked];
       pathSource = "manual";
       resolveStatus = "resolved";
-      await loadBackups();
       // Persist the override for future launches in the background; a
       // failure here doesn't block using the picked path for this session.
       setManualSavePathOverride(game.appid, [picked]).catch((err) => {
@@ -282,12 +273,16 @@
     restoreTriggerEl = trigger;
   }
 
-  function closeRestoreConfirm() {
+  function returnFocusAndClose() {
     restoreTarget = null;
-    restoreErrorMessage = "";
     const trigger = restoreTriggerEl;
     restoreTriggerEl = null;
     trigger?.focus();
+  }
+
+  function closeRestoreConfirm() {
+    returnFocusAndClose();
+    restoreErrorMessage = "";
   }
 
   async function confirmRestore() {
@@ -299,10 +294,7 @@
     busyAction = "restore";
     try {
       await restoreBackup(game.appid, target.id, livePaths);
-      restoreTarget = null;
-      const trigger = restoreTriggerEl;
-      restoreTriggerEl = null;
-      trigger?.focus();
+      returnFocusAndClose();
       restoreSuccessMessage = `Restored "${backupTitle(target)}".`;
       await loadBackups();
     } catch (err) {
