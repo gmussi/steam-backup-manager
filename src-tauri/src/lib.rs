@@ -1,6 +1,7 @@
 mod backups;
 mod config;
 mod paths;
+mod restore;
 mod savepaths;
 mod steam;
 
@@ -28,7 +29,8 @@ pub fn run() {
             backups::create_backup,
             backups::list_backups,
             backups::rename_backup,
-            backups::delete_backup
+            backups::delete_backup,
+            restore::restore_backup
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
