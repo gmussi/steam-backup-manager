@@ -1,4 +1,5 @@
 mod paths;
+mod steam;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -14,7 +15,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_persisted_scope::init())
-        .invoke_handler(tauri::generate_handler![greet, paths::get_app_data_dir])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            paths::get_app_data_dir,
+            steam::list_installed_games
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
