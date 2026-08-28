@@ -29,6 +29,10 @@ tauri-plugin-fs = "2.5.1"
 keyvalues-parser = "0.2.4"
 reqwest = "0.12"
 serde_yaml = "0.9"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+walkdir = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -1,3 +1,4 @@
+mod backups;
 mod config;
 mod paths;
 mod savepaths;
@@ -23,7 +24,11 @@ pub fn run() {
             steam::list_installed_games,
             savepaths::resolve_save_paths,
             savepaths::set_manual_save_path_override,
-            savepaths::refresh_manifest
+            savepaths::refresh_manifest,
+            backups::create_backup,
+            backups::list_backups,
+            backups::rename_backup,
+            backups::delete_backup
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

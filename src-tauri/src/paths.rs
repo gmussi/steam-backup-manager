@@ -29,9 +29,7 @@ pub fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 /// Resolves the directory where timestamped save backups are stored,
 /// creating it (and any missing parents) if it doesn't already exist.
 ///
-/// Not yet called from `lib.rs` — this is scaffolding for later units
-/// (backup create/rename/restore) that will call it directly.
-#[allow(dead_code)]
+/// Called by [`crate::backups`] to create/list/rename/delete backups.
 pub fn backup_root_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app_data_dir(app)?.join(BACKUPS_DIR_NAME);
     std::fs::create_dir_all(&dir)
