@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "fs-backup-root",
+  "description": "Filesystem access for the app's own backup storage and local config, kept under the app data directory (see src-tauri/src/paths.rs). Read/list/create-dir access covers all app-specific directories (Tauri's fs:default); mutating operations (write/remove/rename/copy) are restricted to the backups subtree. Access to arbitrary user-picked save-game folders is granted separately, at runtime, by tauri-plugin-dialog + tauri-plugin-persisted-scope when the user selects a folder — not by this capability.",
+  "windows": ["main"],
+  "permissions": [
+    "fs:default",
+    "fs:allow-write-file",
+    "fs:allow-remove",
+    "fs:allow-rename",
+    "fs:allow-copy-file",
+    {
+      "identifier": "fs:scope",
+      "allow": ["$APPDATA/backups", "$APPDATA/backups/**"]
+    }
+  ]
+}
